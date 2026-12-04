@@ -121,7 +121,9 @@ import {
 import { parseBusinessHours, zonedTimeToUtc, type BusinessHours, type WeekdayKey } from "./businessHours";
 import {
   addStage,
+  applyEnterpriseStages,
   createOpportunity,
+  listStageHistory,
   deleteStage,
   ensureDefaultPipelineStages,
   getOpportunity,
@@ -150,7 +152,10 @@ import {
   setAssignee,
   setLeadDistribution,
 } from "./ops";
-import { centralInboxPage, conversationOpsPanel } from "./viewsOps";
+import { funnelReport } from "./funnel";
+import { hdaSignals, type HdaSignal } from "./hda";
+import { buildSummary, integrationSecret, linkExternalCompany, SUMMARY_PATH, verifyRequest } from "./integration";
+import { adminFunnelPage, centralInboxPage, conversationOpsPanel, funnelReportPage, hdaPage } from "./viewsOps";
 import { computeDashboard } from "./dashboard";
 import { db, runMigrations } from "./db";
 import { type Company, findMembership,
@@ -273,6 +278,21 @@ function clientIp(req: express.Request): string {
 
 app.get("/health", (_req, res) => {
   res.json({ status: "ok", db: db.dialect });
+});
+
+// --- Integração com o HUB ACTION GERAL (somente agregados, assinatura HMAC) --
+app.get(SUMMARY_PATH, async (req, res) => {
+  const secret = integrationSecret();
+  if (!secret) {
+    res.status(404).send("Não encontrado.");
+    return;
+  }
+  if (!verifyRequest(secret, req.header("x-hub-timestamp"), req.header("x-hub-signature-256"))) {
+    res.status(401).json({ error: "assinatura inválida" });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ version: 1, generatedAt: new Date().toISOString(), demo: DEMO_MODE, companies: await buildSummary() });
 });
 
 // --- Webhook oficial do WhatsApp (Meta Cloud API) ---------------------------
@@ -745,6 +765,7 @@ app.post("/admin/empresas", requirePlatformAdmin, async (req, res) => {
     return;
   }
   const company = await createCompany(name);
+  await applyEnterpriseStages(company.id);
   await audit("empresa_criada", { companyId: company.id, userId: res.locals.user.id, detail: company.name, ip: clientIp(req) });
   await renderAdmin(res, { notice: `Empresa "${company.name}" criada em modo demonstração. Gere um convite de administrador para o cliente entrar.` });
 });
@@ -767,6 +788,27 @@ app.post("/admin/empresas/:companyId/plano", requirePlatformAdmin, async (req, r
     ip: clientIp(req),
   });
   await renderAdmin(res, { notice: `Plano de "${company.name}" atualizado.` });
+});
+
+app.post("/admin/empresas/:companyId/vinculo", requirePlatformAdmin, async (req, res) => {
+  const company = await findCompanyById(Number(req.params.companyId));
+  if (!company) {
+    await renderAdmin(res, { error: "Empresa não encontrada." });
+    return;
+  }
+  const externalId = String((req.body as { external_company_id?: string }).external_company_id ?? "");
+  const result = await linkExternalCompany(company.id, externalId);
+  if (result.ok) await audit("vinculo_hub_alterado", { companyId: company.id, userId: res.locals.user.id, detail: externalId.trim() || "removido", ip: clientIp(req) });
+  await renderAdmin(res, result.ok ? { notice: `Vínculo de "${company.name}" atualizado.` } : { error: result.error });
+});
+
+/** Funil consolidado: só números por empresa, sem nomes de clientes. */
+app.get("/admin/funil", requirePlatformAdmin, async (req, res) => {
+  const companies = await listCompaniesForAdmin();
+  const selected = Number(req.query.empresa) || null;
+  const rows = [];
+  for (const c of companies.filter((x) => !selected || x.id === selected)) rows.push({ company: c, report: await funnelReport(c.id) });
+  res.send(adminFunnelPage({ companies, selected, rows }));
 });
 
 app.post("/admin/empresas/:companyId/convites", requirePlatformAdmin, async (req, res) => {
@@ -1295,6 +1337,7 @@ async function renderCrm(res: express.Response, error?: string): Promise<void> {
       stages: await listStages(company.id),
       byStage: await listOpportunitiesByStage(company.id),
       members: await listCompanyMembers(company.id),
+      history: await listStageHistory(company.id),
       error,
     })
   );
@@ -1342,6 +1385,7 @@ app.post("/empresa/:companyId/crm/oportunidades", requireCompanyAccess, async (r
     valueCents: parseReais(body.value),
     responsibleUserId: responsible,
     scheduledAt: parseScheduledAt(body.scheduled_at, company.timezone),
+    createdByUserId: res.locals.user.id,
   });
   res.redirect(`/empresa/${company.id}/crm`);
 });
@@ -1349,7 +1393,7 @@ app.post("/empresa/:companyId/crm/oportunidades", requireCompanyAccess, async (r
 app.post("/empresa/:companyId/crm/oportunidades/:opportunityId/mover", requireCompanyAccess, async (req, res) => {
   const company = res.locals.company;
   const body = req.body as Record<string, string | undefined>;
-  const result = await moveOpportunity(company.id, Number(req.params.opportunityId), Number(body.stage_id), body.lost_reason);
+  const result = await moveOpportunity(company.id, Number(req.params.opportunityId), Number(body.stage_id), body.lost_reason, res.locals.user.id);
   if (!result.ok) {
     res.status(400);
     await renderCrm(res, result.error);
@@ -1446,6 +1490,37 @@ app.post("/empresa/:companyId/crm/etapas/:stageId/excluir", requireCompanyAdmin,
     return;
   }
   res.redirect(`/empresa/${company.id}/crm/etapas`);
+});
+
+app.post("/empresa/:companyId/crm/etapas-modelo", requireCompanyAdmin, async (req, res) => {
+  const company = res.locals.company;
+  const result = await applyEnterpriseStages(company.id);
+  if (!result.ok) {
+    res.status(400).send(crmStagesPage({ company, user: res.locals.user, role: res.locals.membership.role, stages: await listStages(company.id), error: result.error }));
+    return;
+  }
+  await audit("funil_modelo_aplicado", { companyId: company.id, userId: res.locals.user.id, ip: clientIp(req) });
+  res.redirect(`/empresa/${company.id}/crm/etapas`);
+});
+
+app.get("/empresa/:companyId/crm/relatorio", requireCompanyAccess, async (_req, res) => {
+  const company = res.locals.company;
+  await ensureDefaultPipelineStages(company.id);
+  res.send(funnelReportPage({ company, user: res.locals.user, role: res.locals.membership.role, report: await funnelReport(company.id) }));
+});
+
+app.get("/empresa/:companyId/hda", requireCompanyAccess, async (_req, res) => {
+  const company = res.locals.company;
+  // Sinais de campanha só para quem pode ver mídia paga, e só com conta vinculada.
+  const campaigns: HdaSignal[] = [];
+  if (canViewMarketing(res) && (await listAccountsForCompany(company.id)).length > 0) {
+    const bi = await computeCompanyBi(company.id, company.timezone, resolvePeriod("7d", {}, company.timezone), EMPTY_FILTERS);
+    for (const item of await buildAttention(company.id, bi)) {
+      if (item.severity === "INFORMACAO") continue;
+      campaigns.push({ kind: "CAMPANHA", severity: item.severity === "CRITICO" ? "CRITICO" : "ATENCAO", title: item.fact, detail: item.recommendation ?? "", link: "alertas" });
+    }
+  }
+  res.send(hdaPage({ company, user: res.locals.user, role: res.locals.membership.role, signals: await hdaSignals(company, campaigns), demo: DEMO_MODE }));
 });
 
 // --- Dashboard: indicadores reais da empresa conectada ----------------------

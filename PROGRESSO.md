@@ -793,3 +793,11 @@ Sem verificação de posse do e-mail e sem MFA; o limite de tentativas é em mem
 - Não implementado: mídia (imagem/áudio), templates, janela de 24h, respostas rápidas.
 - Verificado: `npm test` 149/149 (SQLite). Não testado com a Meta real; o número de teste não foi alterado.
 - Reverter: `git revert` do commit; as tabelas novas da migração `atendimento` podem ficar.
+
+## Etapa: Funil, assistente HDA e leitura pelo HUB ACTION (03/12/2026, branch `fix/seguranca-p0`, NÃO publicada)
+
+- **Funil**: modelo de 8 etapas (Novo lead, Primeiro contato, Atendimento iniciado, Negociação, Agendamento, Conversão, Perdido, Reativação) nas empresas novas criadas pelo painel; nas existentes, botão "Aplicar modelo" só se não houver oportunidades. Quadro em colunas (mover continua pelo seletor, sem arrastar), histórico de etapas, relatório (valor potencial, tempo por etapa, conversão, origem, responsável) e funil consolidado em `/admin/funil`. Oportunidades antigas não ganham histórico retroativo.
+- **HDA** (`/empresa/:id/hda`): regras locais; sem IA externa. O CRM não tem tarefas: "vencidas" aqui são agendamentos sem registro de comparecimento.
+- **Integração** (`GET /integration/v1/summary`): somente números por empresa vinculada, assinatura HMAC com horário; desligada sem `INTEGRATION_SHARED_SECRET`. Vínculo pelo UUID da empresa, no painel da plataforma.
+- Verificado: `npm test` e `npm run test:pg` 154/154, `npm run build`; telas conferidas com dados fictícios.
+- Reverter: `git revert` do commit; as colunas/tabelas da migração `funil_integracao` podem ficar. Para desligar só a integração, apague a variável.

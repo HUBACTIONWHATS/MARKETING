@@ -49,8 +49,56 @@ const DEFAULT_STAGES: { name: string; isWon: boolean; isLost: boolean; isQualifi
   { name: "Perdido", isWon: false, isLost: true },
 ];
 
+/** Modelo "Enterprise": aplicado às empresas novas e, a pedido, às que ainda não têm oportunidades. */
+export const ENTERPRISE_STAGES: typeof DEFAULT_STAGES = [
+  { name: "Novo lead", isWon: false, isLost: false },
+  { name: "Primeiro contato", isWon: false, isLost: false },
+  { name: "Atendimento iniciado", isWon: false, isLost: false },
+  { name: "Negociação", isWon: false, isLost: false, isQualified: true },
+  { name: "Agendamento", isWon: false, isLost: false },
+  { name: "Conversão", isWon: true, isLost: false },
+  { name: "Perdido", isWon: false, isLost: true },
+  { name: "Reativação", isWon: false, isLost: false },
+];
+
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+/** Troca as etapas pelo modelo. Recusa se houver oportunidade: nada é remapeado por adivinhação. */
+export async function applyEnterpriseStages(companyId: number): Promise<{ ok: boolean; error?: string }> {
+  return db.transaction(async (tx) => {
+    const used = await tx.get<{ c: number }>("SELECT COUNT(*) c FROM opportunities WHERE company_id = ?", companyId);
+    if (used && Number(used.c) > 0) {
+      return { ok: false, error: "Já existem oportunidades. Ajuste as etapas uma a uma para não perder o histórico." };
+    }
+    await tx.run("DELETE FROM pipeline_stages WHERE company_id = ?", companyId);
+    const at = nowIso();
+    for (const [idx, s] of ENTERPRISE_STAGES.entries()) {
+      await tx.run(
+        "INSERT INTO pipeline_stages (company_id, name, position, is_won, is_lost, is_qualified, is_attended, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        companyId, s.name, idx + 1, s.isWon ? 1 : 0, s.isLost ? 1 : 0, s.isQualified ? 1 : 0, s.isAttended ? 1 : 0, at
+      );
+    }
+    return { ok: true };
+  });
+}
+
+export interface StageChange {
+  from_stage_name: string | null;
+  to_stage_name: string;
+  user_name: string | null;
+  changed_at: string;
+  opportunity_id: number;
+}
+
+export function listStageHistory(companyId: number): Promise<StageChange[]> {
+  return db.all<StageChange>(
+    `SELECT h.opportunity_id, h.from_stage_name, h.to_stage_name, h.changed_at, u.name AS user_name
+     FROM opportunity_stage_history h LEFT JOIN users u ON u.id = h.changed_by_user_id
+     WHERE h.company_id = ? ORDER BY h.id`,
+    companyId
+  );
 }
 
 /** Provisiona o funil padrão para uma empresa que ainda não tem etapas. Idempotente. */
@@ -150,6 +198,7 @@ export interface CreateOpportunityInput {
   valueCents: number;
   responsibleUserId?: number | null;
   scheduledAt?: string | null;
+  createdByUserId?: number | null;
 }
 
 export async function createOpportunity(input: CreateOpportunityInput): Promise<Opportunity> {
@@ -167,6 +216,10 @@ export async function createOpportunity(input: CreateOpportunityInput): Promise<
     input.scheduledAt ?? null,
     at,
     at
+  );
+  await db.run(
+    "INSERT INTO opportunity_stage_history (company_id, opportunity_id, to_stage_id, to_stage_name, changed_by_user_id, value_cents, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    input.companyId, row!.id, stage.id, stage.name, input.createdByUserId ?? null, input.valueCents, at
   );
   return (await getOpportunity(input.companyId, row!.id))!;
 }
@@ -212,7 +265,8 @@ export async function moveOpportunity(
   companyId: number,
   opportunityId: number,
   newStageId: number,
-  lostReason?: string
+  lostReason?: string,
+  changedByUserId: number | null = null
 ): Promise<MoveResult> {
   const opp = await getOpportunity(companyId, opportunityId);
   const stage = await getStage(companyId, newStageId);
@@ -236,6 +290,13 @@ export async function moveOpportunity(
     opportunityId,
     companyId
   );
+  if (opp.stage_id !== newStageId) {
+    const from = await getStage(companyId, opp.stage_id);
+    await db.run(
+      "INSERT INTO opportunity_stage_history (company_id, opportunity_id, from_stage_id, to_stage_id, from_stage_name, to_stage_name, changed_by_user_id, value_cents, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      companyId, opportunityId, opp.stage_id, newStageId, from?.name ?? null, stage.name, changedByUserId, opp.value_cents, at
+    );
+  }
   return { ok: true, reached: { qualified: reachesQualified, attended: reachesAttended, won: reachesWon }, opportunity: await getOpportunity(companyId, opportunityId) };
 }
 

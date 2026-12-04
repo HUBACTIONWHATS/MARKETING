@@ -1,4 +1,5 @@
 import { currentShell, PROVIDER_NAV_LABEL, type ShellContext } from "./shellContext";
+import type { StageChange } from "./crm";
 import type { InboxFilters, InboxItem, Label, LeadDistribution } from "./ops";
 import type { MarketingProvider } from "./marketingModels";
 import type {
@@ -346,6 +347,10 @@ const BASE_STYLE = `
 
   /* ---------- CRM ---------- */
   .stage-section { margin-bottom: var(--s5); }
+  .filter-bar { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; margin-bottom: var(--s3); }
+  .filter-bar select { width: auto; min-width: 170px; margin: 0; }
+  .kanban { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(280px, 1fr); gap: var(--s4); overflow-x: auto; align-items: start; padding-bottom: var(--s3); }
+  @media (max-width: 720px) { .kanban { grid-auto-flow: row; grid-auto-columns: auto; } }
   .stage-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: var(--s2); padding-bottom: var(--s2); border-bottom: 1px solid var(--border); }
   .stage-head h3 { margin: 0; text-transform: none; font-size: 14px; color: var(--text-primary); letter-spacing: 0; font-weight: 600; }
   .opp-card { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: var(--s2); background: var(--surface); transition: border-color var(--t); }
@@ -736,6 +741,10 @@ export function adminPage(opts: {
           <label class="checkbox-line" style="align-self:end"><input type="checkbox" name="suspended" value="1" ${c.suspended ? "checked" : ""} /> Suspender acesso</label>
           <div style="align-self:end"><button type="submit" class="btn btn-small">Salvar plano</button></div>
         </form>
+        <form method="post" action="/admin/empresas/${c.id}/vinculo" class="inline-form" style="margin-top:0.6rem">
+          <label style="flex:1">Id desta empresa no HUB ACTION (UUID)<input type="text" name="external_company_id" value="${escapeHtml(c.external_company_id ?? "")}" placeholder="vazio = sem vínculo" /></label>
+          <button type="submit" class="btn btn-small">Salvar vínculo</button>
+        </form>
         <h4 style="margin:1rem 0 0.4rem;font-size:0.8rem;color:#94a3b8;text-transform:uppercase">Usuários</h4>
         ${usersTable(opts.usersByCompany.get(c.id) ?? [], `/admin/usuarios`, opts.currentUserId, "plataforma")}
         ${pendingInvitesList(opts.invitesByCompany.get(c.id) ?? [])}
@@ -754,6 +763,7 @@ export function adminPage(opts: {
           <a href="/admin/integracoes" class="btn btn-small">Integrações</a>
           <a href="/admin/marketing" class="btn btn-small">Marketing</a>
           <a href="/admin/agencia" class="btn btn-small">Agência</a>
+          <a href="/admin/funil" class="btn btn-small">Funil consolidado</a>
           <a href="/admin/whatsapp" class="btn btn-small">Conexões do WhatsApp</a>
           <a href="/admin/log" class="btn btn-small">Log de auditoria</a>
           <form method="post" action="/logout"><button type="submit" class="btn btn-small">Sair</button></form>
@@ -949,6 +959,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: "dashboard", label: "Dashboard" },
   { key: "conversas", label: "Conversas" },
   { key: "crm", label: "CRM" },
+  { key: "hda", label: "Assistente HDA" },
   { key: "relatorios", label: "Relatórios" },
 ];
 
@@ -982,6 +993,7 @@ const svgIcon = (paths: string) =>
 /** Marca inspirada na logo da Hub Action (H inclinado azul + seta laranja). Traços planos, sem brilho. */
 const BRAND_MARK = `<svg viewBox="0 0 40 32" aria-hidden="true"><path d="M3 9l8-5v18l-8 5z" fill="#3b7ddd"/><path d="M15 11l8-5v18l-8 5z" fill="#1f4fa8"/><path d="M11 17l4-3v5l-4 3z" fill="#2c66c4"/><path d="M26 6l12 9-12 9z" fill="#f26a1b"/></svg>`;
 const NAV_ICONS: Record<string, string> = {
+  hda: svgIcon('<path d="M12 3v3M5.6 5.6l2.1 2.1M18.4 5.6l-2.1 2.1"/><rect x="5" y="10" width="14" height="10" rx="3"/><path d="M9.5 14.5h.01M14.5 14.5h.01"/>'),
   dashboard: svgIcon('<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>'),
   conversas: svgIcon('<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>'),
   crm: svgIcon('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7"/><path d="M18.5 13.5a6 6 0 0 1 3 5"/>'),
@@ -1169,13 +1181,13 @@ function inboxFiltersForm(opts: { company: Company; role: Role; filters: InboxFi
   const f = opts.filters;
   const distribution =
     opts.role === "COMPANY_ADMIN"
-      ? `<form method="post" action="/empresa/${opts.company.id}/conversas/distribuicao" class="inline-form" style="margin-bottom:0.75rem">
+      ? `<form method="post" action="/empresa/${opts.company.id}/conversas/distribuicao" class="filter-bar">
           <span class="meta">Distribuição de novos leads:</span>
           <select name="modo">${option("MANUAL", "Manual", opts.distribution)}${option("RODIZIO", "Entre atendentes (menos conversas abertas)", opts.distribution)}</select>
           <button type="submit" class="btn btn-small">Salvar</button>
         </form>`
       : "";
-  return `${distribution}<form method="get" action="/empresa/${opts.company.id}/conversas" class="inline-form" style="flex-wrap:wrap;margin-bottom:0.75rem">
+  return `${distribution}<form method="get" action="/empresa/${opts.company.id}/conversas" class="filter-bar">
     <select name="status" aria-label="Status">${option("", "Todos os status", f.status)}${Object.entries(STATUS_INFO).map(([k, v]) => option(k, v.label, f.status)).join("")}</select>
     <select name="responsavel" aria-label="Responsável">${option("", "Todos os responsáveis", f.assignee)}${option("eu", "Meus", f.assignee)}${option("sem", "Sem responsável", f.assignee)}${opts.members.map((m) => option(String(m.user_id), m.name, f.assignee)).join("")}</select>
     <select name="etiqueta" aria-label="Etiqueta">${option("", "Todas as etiquetas", String(f.labelId ?? ""))}${opts.labels.map((l) => option(String(l.id), l.name, String(f.labelId ?? ""))).join("")}</select>
@@ -1499,6 +1511,14 @@ function toDatetimeLocal(iso: string | null, timeZone: string): string {
   return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}`;
 }
 
+function stageHistoryBlock(history: StageChange[], opportunityId: number): string {
+  const rows = history.filter((h) => h.opportunity_id === opportunityId);
+  if (rows.length === 0) return "";
+  return `<details><summary>Histórico de etapas</summary><ul style="padding-left:1rem">${rows
+    .map((h) => `<li class="meta">${new Date(h.changed_at).toLocaleDateString("pt-BR")}: ${h.from_stage_name ? `${escapeHtml(h.from_stage_name)} &rarr; ` : "criada em "}${escapeHtml(h.to_stage_name)}${h.user_name ? ` (${escapeHtml(h.user_name)})` : ""}</li>`)
+    .join("")}</ul></details>`;
+}
+
 export function crmPage(opts: {
   company: Company;
   user: User;
@@ -1506,6 +1526,7 @@ export function crmPage(opts: {
   stages: PipelineStage[];
   byStage: Map<number, OpportunityWithDetails[]>;
   members: CompanyMember[];
+  history?: StageChange[];
   error?: string;
 }): string {
   const tz = opts.company.timezone;
@@ -1547,6 +1568,7 @@ export function crmPage(opts: {
               ${attended ? `<span>Compareceu: ${attended}</span>` : ""}
               <span>Origem: ${escapeHtml(sourceLabel)} <span class="badge ${confidenceCls}" title="Confiança da atribuição">${escapeHtml(CONFIDENCE_LABELS[o.contact_confidence as AttributionConfidence] ?? o.contact_confidence)}</span></span>
             </div>
+            ${stageHistoryBlock(opts.history ?? [], o.id)}
             ${o.lost_reason ? `<div class="lost-reason">Motivo da perda: ${escapeHtml(o.lost_reason)}</div>` : ""}
             <form method="post" action="/empresa/${opts.company.id}/crm/oportunidades/${o.id}/mover" class="inline-form" style="flex-wrap:wrap">
               <select name="stage_id" style="flex:1;min-width:140px">${stageOptions(o.stage_id)}</select>
@@ -1585,6 +1607,7 @@ export function crmPage(opts: {
     active: "crm",
     body: `<div class="toolbar">
         <h2 style="margin:0">CRM — Funil de vendas</h2>
+        <a href="/empresa/${opts.company.id}/crm/relatorio" class="btn btn-small">Relatório do funil</a>
         <a href="/empresa/${opts.company.id}/crm/etapas" class="btn btn-small">Configurar etapas</a>
       </div>
       ${opts.error ? `<p class="error">${escapeHtml(opts.error)}</p>` : ""}
@@ -1600,7 +1623,7 @@ export function crmPage(opts: {
           <div style="align-self:end"><button type="submit" class="btn btn-primary">Criar oportunidade</button></div>
         </form>
       </details>
-      ${sections}`,
+      <div class="kanban">${sections}</div>`,
   });
 }
 
@@ -1661,6 +1684,14 @@ export function crmStagesPage(opts: { company: Company; user: User; role: Role; 
       </div>
       ${opts.error ? `<p class="error">${escapeHtml(opts.error)}</p>` : ""}
       ${canEdit ? "" : '<p class="meta">Só o administrador da empresa altera as etapas.</p>'}
+      ${
+        canEdit
+          ? `<form method="post" action="/empresa/${opts.company.id}/crm/etapas-modelo" class="inline-form" style="margin-bottom:0.75rem">
+              <span class="meta">Modelo de 8 etapas (Novo lead … Reativação). Só quando não há oportunidades.</span>
+              <button type="submit" class="btn btn-small">Aplicar modelo</button>
+            </form>`
+          : ""
+      }
       <ul class="conv-list">${rows}</ul>
       ${
         canEdit
