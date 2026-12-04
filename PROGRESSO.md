@@ -729,7 +729,7 @@ Marketing: `/empresa/:id/marketing` (central), `/marketing/campanhas`, `/marketi
 ### Pendências / observações
 
 - `memberships.can_view_marketing` só pode ser ligado direto no banco (não há tela) — igual a antes.
-- `acceptInvite` (access.ts) sobrescreve a senha de um usuário já existente que aceite um convite — apontado pela auditoria; não tratado nesta etapa.
+- `acceptInvite` sobrescrevia a senha de conta existente — **corrigido** na etapa "Segurança P0" (abaixo).
 - Em produção, para o CRM deixar de ser marcado como "demonstração", desligue `DEMO_MODE=false` no Render (nenhuma variável nova nesta etapa).
 
 ## Etapa concluída: Etapa 19 — Painel premium v3 (referência visual do cliente): dashboard consolidado, Metas, Criativos, inteligência executiva
@@ -758,3 +758,29 @@ Reais: tudo que vem de `marketing_metrics_daily` (campanha), CRM (leads, qualifi
 - `npx tsc --noEmit` limpo · `npm run build` ok · **128/128 testes em SQLite e Postgres** (novos: filtros objetivo/conta, criativos por anúncio, heatmap, telas Metas/Criativos/dashboard, menu).
 - Capturas 1440/1280 (Chrome headless, SQLite descartável): dashboard consolidado, visão geral, Meta, Google, criativos (vazio e com dados), metas, inteligência.
 - Sem novas variáveis de ambiente; rotas antigas preservadas; Meta/Google 100% somente leitura.
+
+## Etapa: Segurança P0 (03/12/2026, branch `fix/seguranca-p0`, NÃO publicada)
+
+### Corrigido (testes em [src/seguranca.test.ts](src/seguranca.test.ts))
+- **Crítica** — convite para e-mail já cadastrado trocava a senha e reativava a conta. Agora exige a senha atual (com limite de tentativas) ou sessão da própria conta; nunca altera senha nem reativa.
+- **Alta** — administrador de empresa gerava link de nova senha para qualquer membro (inclusive de várias empresas ou administrador da plataforma) e desativava a conta global. Agora só redefine quem existe apenas na empresa dele, e "Desativar" corta só o acesso àquela empresa (`memberships.disabled_at`).
+- Convite e redefinição: uso único também em pedidos simultâneos; link novo substitui o anterior; permissão de quem gerou é revalidada no uso; data ilegível conta como expirada.
+- Responsável por oportunidade/alerta precisa ser membro ativo da empresa; nome de pessoa de outra empresa não aparece no funil.
+- Alterar a estrutura do funil (adicionar, renomear, reordenar, excluir) passou a ser **só do administrador da empresa** (mudança de comportamento: antes o atendente também podia).
+- Derrubar sessões do usuário 5 derrubava também as do 50, 51…
+- Mensagem real do WhatsApp podia entrar numa conversa simulada. Fuso horário inválido era aceito.
+- `.env` pode ser ignorado (`CRM_SKIP_ENV_FILE=1`) e o servidor só abre porta quando executado diretamente.
+
+### Verificado
+`npm test` 142/142 (SQLite) · `npm run test:pg` 142/142 (Postgres local) · `npm run build` ok. Não testado em Neon/Render.
+
+### Antes/depois de publicar (precisa de autorização)
+1. Backup do banco na Neon. A migração `0004_acesso_por_empresa` só adiciona uma coluna e roda na inicialização.
+2. Revisar o log de auditoria: `convite_criado` seguido de `convite_aceito` para e-mail que já tinha conta, e `redefinicao_gerada` por administrador de empresa. Se houver suspeita, redefinir a senha dessas contas pelo painel da plataforma.
+3. Quem um administrador de empresa tinha desativado antes continua com a **conta** desativada: só a plataforma reativa.
+
+### Como reverter
+`git revert` do commit desta etapa. A coluna `disabled_at` pode ficar (o código antigo a ignora) — **atenção**: ao voltar, acessos desativados por empresa voltam a valer.
+
+### Pendências
+Sem verificação de posse do e-mail e sem MFA; o limite de tentativas é em memória (uma instância).

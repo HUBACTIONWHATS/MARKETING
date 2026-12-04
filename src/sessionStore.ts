@@ -5,9 +5,17 @@
  * Sem dependência nova.
  */
 import session from "express-session";
-import { db } from "./db";
+import { db, type DbClient } from "./db";
 
 const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
+
+/**
+ * Derruba as sessões de UM usuário. Os dois padrões fecham o número: sem o
+ * delimitador, o usuário 5 derrubaria também as sessões do 50 e do 51.
+ */
+export async function deleteUserSessions(userId: number, client: DbClient = db): Promise<void> {
+  await client.run("DELETE FROM sessions WHERE sess LIKE ? OR sess LIKE ?", `%"userId":${userId},%`, `%"userId":${userId}}%`);
+}
 
 export class SqliteSessionStore extends session.Store {
   private lastPurge = 0;

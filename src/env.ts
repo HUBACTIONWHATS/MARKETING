@@ -6,8 +6,11 @@
  */
 import path from "path";
 
-try {
-  process.loadEnvFile(path.join(__dirname, "..", ".env"));
-} catch (err) {
-  if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+// Testes que importam o servidor definem CRM_SKIP_ENV_FILE=1: o .env local pode apontar para um banco real.
+if (process.env.CRM_SKIP_ENV_FILE !== "1") {
+  try {
+    process.loadEnvFile(path.join(__dirname, "..", ".env"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
 }

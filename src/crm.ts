@@ -182,6 +182,7 @@ export async function listOpportunitiesByStage(companyId: number): Promise<Map<n
      FROM opportunities o
      JOIN contacts c ON c.id = o.contact_id
      LEFT JOIN users u ON u.id = o.responsible_user_id
+       AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.company_id = o.company_id)
      WHERE o.company_id = ?
      ORDER BY o.updated_at DESC`,
     companyId

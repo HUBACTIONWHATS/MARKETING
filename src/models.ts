@@ -1,4 +1,5 @@
 import { db } from "./db";
+import { deleteUserSessions } from "./sessionStore";
 
 export type Role = "COMPANY_ADMIN" | "AGENT";
 
@@ -36,6 +37,8 @@ export interface Membership {
   created_at: string;
   /** Capability: atendente com acesso aos relatórios de mídia paga (administrador da empresa sempre tem). */
   can_view_marketing: number; // 0 | 1
+  /** Acesso a ESTA empresa desativado pelo administrador dela. Não afeta outras empresas nem a conta. */
+  disabled_at: string | null;
 }
 
 export interface MembershipWithCompany extends Membership {
@@ -65,15 +68,48 @@ export function listMembershipsForUser(userId: number): Promise<MembershipWithCo
     `SELECT m.*, c.name AS company_name, c.slug AS company_slug
      FROM memberships m
      JOIN companies c ON c.id = m.company_id
-     WHERE m.user_id = ?
+     WHERE m.user_id = ? AND m.disabled_at IS NULL
      ORDER BY c.name`,
     userId
   );
 }
 
-/** Fonte da verdade do isolamento: só existe acesso se houver uma linha de associação. */
+/** Fonte da verdade do isolamento: só existe acesso se houver uma associação ATIVA. */
 export function findMembership(userId: number, companyId: number): Promise<Membership | undefined> {
-  return db.get<Membership>("SELECT * FROM memberships WHERE user_id = ? AND company_id = ?", userId, companyId);
+  return db.get<Membership>("SELECT * FROM memberships WHERE user_id = ? AND company_id = ? AND disabled_at IS NULL", userId, companyId);
+}
+
+/** Pode receber trabalho nesta empresa (responsável por oportunidade, alerta etc.)? */
+export async function isActiveMember(companyId: number, userId: number): Promise<boolean> {
+  const row = await db.get(
+    "SELECT 1 AS x FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = ? AND m.user_id = ? AND m.disabled_at IS NULL AND u.active = 1",
+    companyId,
+    userId
+  );
+  return !!row;
+}
+
+/** Liga ou desliga o acesso de um usuário a UMA empresa. Nunca mexe na conta (users). */
+export async function setMembershipEnabled(companyId: number, userId: number, enabled: boolean): Promise<boolean> {
+  const result = await db.run(
+    "UPDATE memberships SET disabled_at = ? WHERE company_id = ? AND user_id = ?",
+    enabled ? null : new Date().toISOString(),
+    companyId,
+    userId
+  );
+  return result.changes > 0;
+}
+
+/**
+ * O administrador de uma empresa só pode redefinir a senha de quem existe
+ * apenas dentro dela. Administrador da plataforma e usuário de mais de uma
+ * empresa ficam com a Hub Action: a senha vale para todas as empresas.
+ */
+export async function isManagedOnlyByCompany(companyId: number, userId: number): Promise<boolean> {
+  const user = await findUserById(userId);
+  if (!user || Number(user.is_platform_admin) === 1) return false;
+  const rows = await db.all<{ company_id: number }>("SELECT company_id FROM memberships WHERE user_id = ?", userId);
+  return rows.length === 1 && rows[0].company_id === companyId;
 }
 
 export async function updateCompanySettings(companyId: number, timezone: string, businessHoursJson: string): Promise<void> {
@@ -144,12 +180,15 @@ export interface CompanyUserRow {
   name: string;
   email: string;
   role: Role;
+  /** Conta (global): só a Hub Action altera. */
   active: number;
+  /** Acesso a esta empresa. */
+  disabled_at: string | null;
 }
 
 export function listCompanyUsers(companyId: number): Promise<CompanyUserRow[]> {
   return db.all<CompanyUserRow>(
-    `SELECT u.id AS user_id, u.name, u.email, m.role, u.active
+    `SELECT u.id AS user_id, u.name, u.email, m.role, u.active, m.disabled_at
      FROM memberships m JOIN users u ON u.id = m.user_id
      WHERE m.company_id = ? ORDER BY u.name`,
     companyId
@@ -158,5 +197,5 @@ export function listCompanyUsers(companyId: number): Promise<CompanyUserRow[]> {
 
 export async function setUserActive(userId: number, active: boolean): Promise<void> {
   await db.run("UPDATE users SET active = ? WHERE id = ?", active ? 1 : 0, userId);
-  if (!active) await db.run("DELETE FROM sessions WHERE sess LIKE ?", `%"userId":${userId}%`);
+  if (!active) await deleteUserSessions(userId);
 }

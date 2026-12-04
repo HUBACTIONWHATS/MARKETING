@@ -46,7 +46,12 @@ export async function requirePlatformAdmin(req: Request, res: Response, next: Ne
  * empresa — o painel dele é separado (/admin) e não expõe dados operacionais.
  */
 export async function requireCompanyAccess(req: Request, res: Response, next: NextFunction): Promise<void> {
-  await requireAuth(req, res, async () => {
+  let authenticated = false;
+  await requireAuth(req, res, () => {
+    authenticated = true;
+  });
+  if (!authenticated) return;
+  {
     const companyId = Number(req.params.companyId);
     if (!Number.isInteger(companyId)) {
       res.status(404).send("Empresa não encontrada.");
@@ -70,7 +75,7 @@ export async function requireCompanyAccess(req: Request, res: Response, next: Ne
     res.locals.company = company;
     res.locals.membership = membership;
     next();
-  });
+  }
 }
 
 // --- Mídia paga (Marketing / Inteligência / Alertas) ----------------------------------------

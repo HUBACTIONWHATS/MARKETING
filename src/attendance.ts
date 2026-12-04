@@ -176,14 +176,18 @@ export function getContact(companyId: number, contactId: number): Promise<Contac
   return db.get<Contact>("SELECT * FROM contacts WHERE id = ? AND company_id = ?", contactId, companyId);
 }
 
-/** Última conversa ainda não encerrada desse contato (qualquer canal) — evita criar uma conversa nova a cada mensagem recebida. */
-export function findOpenConversationForContact(companyId: number, contactId: number): Promise<Conversation | undefined> {
+/**
+ * Última conversa não encerrada desse contato NO MESMO CANAL. Uma mensagem real
+ * nunca entra numa conversa simulada: a resposta não seria enviada ao cliente.
+ */
+export function findOpenConversationForContact(companyId: number, contactId: number, channel: string): Promise<Conversation | undefined> {
   return db.get<Conversation>(
     `SELECT * FROM conversations
-     WHERE company_id = ? AND contact_id = ? AND status != 'ENCERRADO'
+     WHERE company_id = ? AND contact_id = ? AND channel = ? AND status != 'ENCERRADO'
      ORDER BY updated_at DESC LIMIT 1`,
     companyId,
-    contactId
+    contactId,
+    channel
   );
 }
 
@@ -193,7 +197,7 @@ export async function findOrCreateOpenConversation(
   mode: ConversationMode,
   channel: string
 ): Promise<Conversation> {
-  return (await findOpenConversationForContact(companyId, contactId)) ?? (await createConversation(companyId, contactId, mode, channel));
+  return (await findOpenConversationForContact(companyId, contactId, channel)) ?? (await createConversation(companyId, contactId, mode, channel));
 }
 
 export function getConversation(companyId: number, conversationId: number): Promise<Conversation | undefined> {

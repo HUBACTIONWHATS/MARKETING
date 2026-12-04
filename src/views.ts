@@ -550,19 +550,37 @@ export function messagePage(title: string, text: string, linkHref = "/login", li
   );
 }
 
-/** Aceite de convite: quem recebeu o link cria a própria senha. */
-export function invitePage(opts: { token: string; email: string; companyName: string; error?: string }): string {
+/**
+ * Aceite de convite. Conta nova: cria a própria senha. Conta existente: confirma
+ * a senha atual (ou já está logada); a senha não muda.
+ */
+export function invitePage(opts: {
+  token: string;
+  email: string;
+  companyName: string;
+  existingAccount?: boolean;
+  loggedInAsInvitee?: boolean;
+  error?: string;
+}): string {
+  const fields = !opts.existingAccount
+    ? `<label>Seu nome<input type="text" name="name" required /></label>
+          <label>Senha (mínimo 8 caracteres)<input type="password" name="password" required minlength="8" /></label>
+          <button type="submit">Criar acesso</button>`
+    : opts.loggedInAsInvitee
+      ? `<p class="meta">Você já está conectado nesta conta.</p>
+          <button type="submit">Adicionar empresa à minha conta</button>`
+      : `<p class="meta">Este e-mail já tem conta. Confirme com sua senha atual; ela não será alterada.</p>
+          <label>Senha atual<input type="password" name="password" required autocomplete="current-password" /></label>
+          <button type="submit">Adicionar empresa à minha conta</button>`;
   return page(
-    "Criar acesso — HUB ACTION",
+    "Convite — HUB ACTION",
     `<div class="center-screen">
       <div class="card">
-        <h1>Criar seu acesso</h1>
+        <h1>${opts.existingAccount ? "Aceitar convite" : "Criar seu acesso"}</h1>
         <p style="color:#94a3b8;font-size:0.85rem">Convite para <strong>${escapeHtml(opts.companyName)}</strong>, e-mail <strong>${escapeHtml(opts.email)}</strong>.</p>
         ${opts.error ? `<p class="error">${escapeHtml(opts.error)}</p>` : ""}
         <form method="post" action="/convite/${encodeURIComponent(opts.token)}">
-          <label>Seu nome<input type="text" name="name" required /></label>
-          <label>Senha (mínimo 8 caracteres)<input type="password" name="password" required minlength="8" /></label>
-          <button type="submit">Criar acesso</button>
+          ${fields}
         </form>
       </div>
     </div>`
@@ -636,24 +654,31 @@ function generatedLinkPanel(link: GeneratedLink): string {
 }
 
 /** Lista de usuários com ações (redefinir senha, ativar/desativar) — reaproveitada pela Hub Action e pelo admin da empresa. */
-function usersTable(users: CompanyUserRow[], actionBase: string, currentUserId: number): string {
+function usersTable(users: CompanyUserRow[], actionBase: string, currentUserId: number, scope: "plataforma" | "empresa"): string {
   if (users.length === 0) return '<p class="meta">Nenhum usuário ainda.</p>';
   const rows = users
-    .map(
-      (u) => `<tr>
+    .map((u) => {
+      // A Hub Action liga/desliga a conta; o administrador da empresa, só o acesso à própria empresa.
+      const enabled = scope === "plataforma" ? !!u.active : !u.disabled_at;
+      const status = !u.active
+        ? '<span class="badge badge-encerrado">conta desativada</span>'
+        : u.disabled_at
+          ? '<span class="badge badge-encerrado">sem acesso à empresa</span>'
+          : '<span class="badge badge-humano">ativo</span>';
+      return `<tr>
         <td>${escapeHtml(u.name)}<br /><span class="meta">${escapeHtml(u.email)}</span></td>
         <td>${ROLE_SHORT[u.role]}</td>
-        <td>${u.active ? '<span class="badge badge-humano">ativo</span>' : '<span class="badge badge-encerrado">desativado</span>'}</td>
+        <td>${status}</td>
         <td style="white-space:nowrap">
           <form method="post" action="${actionBase}/${u.user_id}/redefinir" style="display:inline"><button type="submit" class="btn btn-small">Link de nova senha</button></form>
           ${
             u.user_id === currentUserId
               ? ""
-              : `<form method="post" action="${actionBase}/${u.user_id}/ativo" style="display:inline"><input type="hidden" name="active" value="${u.active ? "0" : "1"}" /><button type="submit" class="btn btn-small ${u.active ? "btn-danger" : ""}">${u.active ? "Desativar" : "Reativar"}</button></form>`
+              : `<form method="post" action="${actionBase}/${u.user_id}/ativo" style="display:inline"><input type="hidden" name="active" value="${enabled ? "0" : "1"}" /><button type="submit" class="btn btn-small ${enabled ? "btn-danger" : ""}">${enabled ? "Desativar" : "Reativar"}</button></form>`
           }
         </td>
-      </tr>`
-    )
+      </tr>`;
+    })
     .join("");
   return `<div style="overflow-x:auto"><table class="hours-table">
     <thead><tr><th>Usuário</th><th>Perfil</th><th>Status</th><th>Ações</th></tr></thead>
@@ -710,7 +735,7 @@ export function adminPage(opts: {
           <div style="align-self:end"><button type="submit" class="btn btn-small">Salvar plano</button></div>
         </form>
         <h4 style="margin:1rem 0 0.4rem;font-size:0.8rem;color:#94a3b8;text-transform:uppercase">Usuários</h4>
-        ${usersTable(opts.usersByCompany.get(c.id) ?? [], `/admin/usuarios`, opts.currentUserId)}
+        ${usersTable(opts.usersByCompany.get(c.id) ?? [], `/admin/usuarios`, opts.currentUserId, "plataforma")}
         ${pendingInvitesList(opts.invitesByCompany.get(c.id) ?? [])}
         ${inviteForm(`/admin/empresas/${c.id}/convites`, true)}
       </div>`;
@@ -1360,7 +1385,7 @@ export function settingsPage(opts: {
         ${opts.team.notice ? `<p class="success">${escapeHtml(opts.team.notice)}</p>` : ""}
         ${opts.team.error ? `<p class="error">${escapeHtml(opts.team.error)}</p>` : ""}
         ${opts.team.generatedLink ? generatedLinkPanel(opts.team.generatedLink) : ""}
-        ${usersTable(opts.team.users, `/empresa/${opts.company.id}/configuracoes/equipe`, opts.team.currentUserId)}
+        ${usersTable(opts.team.users, `/empresa/${opts.company.id}/configuracoes/equipe`, opts.team.currentUserId, "empresa")}
         ${pendingInvitesList(opts.team.invites)}
         ${inviteForm(`/empresa/${opts.company.id}/configuracoes/equipe/convites`, true)}
       </div>`
@@ -1539,8 +1564,12 @@ export function crmPage(opts: {
 }
 
 export function crmStagesPage(opts: { company: Company; user: User; role: Role; stages: PipelineStage[]; error?: string }): string {
+  const canEdit = opts.role === "COMPANY_ADMIN";
   const rows = opts.stages
     .map((s, idx) => {
+      if (!canEdit) {
+        return `<li><span>${escapeHtml(s.name)}${s.is_won ? ' <span class="badge badge-humano">venda concluída</span>' : ""}${s.is_lost ? ' <span class="badge badge-encerrado">perdido</span>' : ""}</span></li>`;
+      }
       const protectedStage = s.is_won || s.is_lost;
       const tag = s.is_won ? '<span class="badge badge-humano">venda concluída</span>' : s.is_lost ? '<span class="badge badge-encerrado">perdido</span>' : "";
       const flags = s.is_won || s.is_lost
@@ -1590,14 +1619,19 @@ export function crmStagesPage(opts: { company: Company; user: User; role: Role; 
         <a href="/empresa/${opts.company.id}/crm" class="btn btn-small">&larr; Voltar ao CRM</a>
       </div>
       ${opts.error ? `<p class="error">${escapeHtml(opts.error)}</p>` : ""}
+      ${canEdit ? "" : '<p class="meta">Só o administrador da empresa altera as etapas.</p>'}
       <ul class="conv-list">${rows}</ul>
-      <div class="panel">
+      ${
+        canEdit
+          ? `<div class="panel">
         <h3>Adicionar etapa</h3>
         <form method="post" action="/empresa/${opts.company.id}/crm/etapas" class="inline-form">
           <input type="text" name="name" required placeholder="Nome da nova etapa" />
           <button type="submit" class="btn btn-primary">Adicionar</button>
         </form>
-      </div>`,
+      </div>`
+          : ""
+      }`,
   });
 }
 

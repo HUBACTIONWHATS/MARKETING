@@ -8,6 +8,7 @@ import {
   completePasswordReset,
   createInvite,
   createPasswordReset,
+  findInvitedAccount,
   findValidToken,
   listAuditEntries,
   listPendingInvites,
@@ -140,6 +141,9 @@ import { type Company, findMembership,
   findCompanyById,
   findUserByEmail,
   findUserById,
+  isActiveMember,
+  isManagedOnlyByCompany,
+  setMembershipEnabled,
   listCompaniesForAdmin,
   listCompanyMembers,
   listCompanyUsers,
@@ -422,7 +426,16 @@ app.get("/convite/:token", async (req, res) => {
     res.status(404).send(messagePage("Convite inválido", "Este convite não existe, já foi usado ou expirou. Peça um novo link a quem te convidou."));
     return;
   }
-  res.send(invitePage({ token, email: invite.email, companyName: company.name }));
+  const account = await findInvitedAccount(invite.email);
+  res.send(
+    invitePage({
+      token,
+      email: invite.email,
+      companyName: company.name,
+      existingAccount: !!account,
+      loggedInAsInvitee: !!account && req.session.userId === account.id,
+    })
+  );
 });
 
 app.post("/convite/:token", async (req, res) => {
@@ -434,17 +447,40 @@ app.post("/convite/:token", async (req, res) => {
     res.status(404).send(messagePage("Convite inválido", "Este convite não existe, já foi usado ou expirou."));
     return;
   }
-  if (!name || !name.trim()) {
-    res.status(400).send(invitePage({ token, email: invite.email, companyName: company.name, error: "Informe seu nome." }));
+  const account = await findInvitedAccount(invite.email);
+  const view = {
+    token,
+    email: invite.email,
+    companyName: company.name,
+    existingAccount: !!account,
+    loggedInAsInvitee: !!account && req.session.userId === account.id,
+  };
+  if (!account && (!name || !name.trim())) {
+    res.status(400).send(invitePage({ ...view, error: "Informe seu nome." }));
     return;
   }
-  const result = await acceptInvite(token, name, password ?? "");
+  // Para conta existente o formulário confere a senha atual: mesmo limite de tentativas do login.
+  const ip = clientIp(req);
+  const throttle = checkLoginThrottle(ip, invite.email);
+  if (account && throttle.locked) {
+    res.status(429).send(invitePage({ ...view, error: `Muitas tentativas. Tente de novo em ${throttle.retryAfterMinutes} minuto(s).` }));
+    return;
+  }
+  const result = await acceptInvite(token, name ?? "", password ?? "", { sessionUserId: req.session.userId });
   if (!result.ok) {
-    res.status(400).send(invitePage({ token, email: invite.email, companyName: company.name, error: result.error }));
+    if (result.wrongPassword) {
+      recordLoginFailure(ip, invite.email);
+      await audit("convite_senha_incorreta", { companyId: company.id, detail: invite.email, ip });
+    }
+    res.status(400).send(invitePage({ ...view, error: result.error }));
     return;
   }
-  await audit("convite_aceito", { companyId: company.id, userId: result.userId, detail: invite.email, ip: clientIp(req) });
-  res.send(messagePage("Acesso criado", `Pronto! Entre com o e-mail ${invite.email} e a senha que você acabou de criar.`));
+  await audit("convite_aceito", { companyId: company.id, userId: result.userId, detail: invite.email, ip });
+  res.send(
+    result.existingAccount
+      ? messagePage("Empresa adicionada", `${company.name} foi adicionada à sua conta. Sua senha continua a mesma.`)
+      : messagePage("Acesso criado", `Pronto! Entre com o e-mail ${invite.email} e a senha que você acabou de criar.`)
+  );
 });
 
 app.get("/redefinir/:token", async (req, res) => {
@@ -1062,6 +1098,12 @@ app.post("/empresa/:companyId/configuracoes/equipe/:userId/redefinir", requireCo
     await renderSettings(res, { error: "Usuário não pertence a esta empresa." });
     return;
   }
+  if (!(await isManagedOnlyByCompany(company.id, target.user_id))) {
+    await audit("redefinicao_negada", { companyId: company.id, userId: target.user_id, detail: `por ${res.locals.user.email}`, ip: clientIp(req) });
+    res.status(403);
+    await renderSettings(res, { error: "Esta conta também é usada fora desta empresa. Peça o link de nova senha à Hub Action." });
+    return;
+  }
   const token = await createPasswordReset(target.user_id, target.email, res.locals.user.id);
   await audit("redefinicao_gerada", { companyId: company.id, userId: target.user_id, detail: `por ${res.locals.user.email}`, ip: clientIp(req) });
   await renderSettings(res, { generatedLink: { label: `Nova senha para ${target.name} — vale 2 horas`, url: `${publicBaseUrl()}/redefinir/${token}` } });
@@ -1075,9 +1117,10 @@ app.post("/empresa/:companyId/configuracoes/equipe/:userId/ativo", requireCompan
     return;
   }
   const active = (req.body as { active?: string }).active === "1";
-  await setUserActive(target.user_id, active);
-  await audit(active ? "usuario_reativado" : "usuario_desativado", { companyId: company.id, userId: target.user_id, detail: `por ${res.locals.user.email}`, ip: clientIp(req) });
-  await renderSettings(res, { notice: `${target.name} ${active ? "reativado" : "desativado"}.` });
+  // Só o acesso a esta empresa. A conta (e as outras empresas da pessoa) é da Hub Action.
+  await setMembershipEnabled(company.id, target.user_id, active);
+  await audit(active ? "acesso_empresa_reativado" : "acesso_empresa_desativado", { companyId: company.id, userId: target.user_id, detail: `por ${res.locals.user.email}`, ip: clientIp(req) });
+  await renderSettings(res, { notice: `Acesso de ${target.name} a esta empresa ${active ? "reativado" : "desativado"}.` });
 });
 
 const WEEKDAY_KEYS: WeekdayKey[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -1092,6 +1135,12 @@ app.post("/empresa/:companyId/configuracoes", requireCompanyAccess, async (req, 
   const timezone = body.timezone || company.timezone;
   const hours: BusinessHours = {} as BusinessHours;
   let error: string | undefined;
+  try {
+    new Intl.DateTimeFormat("pt-BR", { timeZone: timezone });
+  } catch {
+    res.status(400).send("Fuso horário inválido.");
+    return;
+  }
 
   for (const key of WEEKDAY_KEYS) {
     const open = body[`${key}_aberto`] === "1";
@@ -1170,6 +1219,14 @@ function parseScheduledAt(value: string | undefined, timeZone: string): string |
   return zonedTimeToUtc(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), timeZone).toISOString();
 }
 
+/** Responsável vindo do formulário: vazio, o atual ou um membro ativo DESTA empresa. */
+async function parseResponsible(companyId: number, value: string | undefined, current: number | null = null): Promise<number | null | "invalido"> {
+  if (!value) return null;
+  const id = Number(value);
+  if (!Number.isInteger(id)) return "invalido";
+  return id === current || (await isActiveMember(companyId, id)) ? id : "invalido";
+}
+
 function parseReais(value: string | undefined): number {
   const n = Number((value || "0").replace(",", "."));
   return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) : 0;
@@ -1182,13 +1239,18 @@ app.post("/empresa/:companyId/crm/oportunidades", requireCompanyAccess, async (r
     res.status(400).send("Contato e título são obrigatórios.");
     return;
   }
+  const responsible = await parseResponsible(company.id, body.responsible_user_id);
+  if (responsible === "invalido") {
+    res.status(400).send("Responsável não pertence a esta empresa.");
+    return;
+  }
   const contact = await findOrCreateContact(company.id, body.contact_name, body.contact_phone);
   await createOpportunity({
     companyId: company.id,
     contactId: contact.id,
     title: body.title,
     valueCents: parseReais(body.value),
-    responsibleUserId: body.responsible_user_id ? Number(body.responsible_user_id) : null,
+    responsibleUserId: responsible,
     scheduledAt: parseScheduledAt(body.scheduled_at, company.timezone),
   });
   res.redirect(`/empresa/${company.id}/crm`);
@@ -1221,8 +1283,13 @@ app.post("/empresa/:companyId/crm/oportunidades/:opportunityId/editar", requireC
   const before = await getOpportunity(company.id, opportunityId);
   const scheduledAt = parseScheduledAt(body.scheduled_at, company.timezone);
   const attendedAt = parseScheduledAt(body.attended_at, company.timezone);
+  const responsible = await parseResponsible(company.id, body.responsible_user_id, before?.responsible_user_id ?? null);
+  if (responsible === "invalido") {
+    res.status(400).send("Responsável não pertence a esta empresa.");
+    return;
+  }
   await updateOpportunityDetails(company.id, opportunityId, {
-    responsibleUserId: body.responsible_user_id ? Number(body.responsible_user_id) : null,
+    responsibleUserId: responsible,
     valueCents: parseReais(body.value),
     scheduledAt,
     attendedAt,
@@ -1245,12 +1312,8 @@ app.post("/empresa/:companyId/crm/contatos/:contactId/origem", requireCompanyAcc
   res.redirect(`/empresa/${company.id}/crm`);
 });
 
-app.post("/empresa/:companyId/crm/etapas/:stageId/marcadores", requireCompanyAccess, async (req, res) => {
+app.post("/empresa/:companyId/crm/etapas/:stageId/marcadores", requireCompanyAdmin, async (req, res) => {
   const company = res.locals.company;
-  if (res.locals.membership.role !== "COMPANY_ADMIN") {
-    res.status(403).send("Apenas o administrador da empresa pode alterar os marcadores das etapas.");
-    return;
-  }
   const body = req.body as { is_qualified?: string; is_attended?: string };
   await setStageFlags(company.id, Number(req.params.stageId), { isQualified: body.is_qualified === "1", isAttended: body.is_attended === "1" });
   res.redirect(`/empresa/${company.id}/crm/etapas`);
@@ -1262,28 +1325,28 @@ app.get("/empresa/:companyId/crm/etapas", requireCompanyAccess, async (_req, res
   res.send(crmStagesPage({ company, user: res.locals.user, role: res.locals.membership.role, stages: await listStages(company.id) }));
 });
 
-app.post("/empresa/:companyId/crm/etapas", requireCompanyAccess, async (req, res) => {
+app.post("/empresa/:companyId/crm/etapas", requireCompanyAdmin, async (req, res) => {
   const company = res.locals.company;
   const { name } = req.body as { name?: string };
   if (name && name.trim()) await addStage(company.id, name.trim());
   res.redirect(`/empresa/${company.id}/crm/etapas`);
 });
 
-app.post("/empresa/:companyId/crm/etapas/:stageId/renomear", requireCompanyAccess, async (req, res) => {
+app.post("/empresa/:companyId/crm/etapas/:stageId/renomear", requireCompanyAdmin, async (req, res) => {
   const company = res.locals.company;
   const { name } = req.body as { name?: string };
   if (name && name.trim()) await renameStage(company.id, Number(req.params.stageId), name.trim());
   res.redirect(`/empresa/${company.id}/crm/etapas`);
 });
 
-app.post("/empresa/:companyId/crm/etapas/:stageId/mover", requireCompanyAccess, async (req, res) => {
+app.post("/empresa/:companyId/crm/etapas/:stageId/mover", requireCompanyAdmin, async (req, res) => {
   const company = res.locals.company;
   const { direction } = req.body as { direction?: string };
   await reorderStage(company.id, Number(req.params.stageId), direction === "up" ? "up" : "down");
   res.redirect(`/empresa/${company.id}/crm/etapas`);
 });
 
-app.post("/empresa/:companyId/crm/etapas/:stageId/excluir", requireCompanyAccess, async (req, res) => {
+app.post("/empresa/:companyId/crm/etapas/:stageId/excluir", requireCompanyAdmin, async (req, res) => {
   const company = res.locals.company;
   const result = await deleteStage(company.id, Number(req.params.stageId));
   if (!result.ok) {
@@ -1620,8 +1683,7 @@ app.post("/empresa/:companyId/alertas/:alertId/status", requireMarketingAccess, 
   const { status, assignee } = req.body as { status?: string; assignee?: string };
   const valid = (["ABERTO", "EM_ANALISE", "RESOLVIDO", "IGNORADO"] as AlertStatus[]).includes(status as AlertStatus);
   if (valid) {
-    const members = await listCompanyMembers(company.id);
-    const assigneeId = assignee && members.some((m) => m.user_id === Number(assignee)) ? Number(assignee) : null;
+    const assigneeId = assignee && (await isActiveMember(company.id, Number(assignee))) ? Number(assignee) : null;
     await updateAlertStatus(company.id, Number(req.params.alertId), status as AlertStatus, assigneeId);
   }
   res.redirect(`/empresa/${company.id}/alertas`);
@@ -1924,7 +1986,11 @@ async function main(): Promise<void> {
   });
 }
 
-main().catch((err) => {
-  console.error("Falha ao iniciar:", err);
-  process.exit(1);
-});
+export { app };
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("Falha ao iniciar:", err);
+    process.exit(1);
+  });
+}
