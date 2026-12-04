@@ -111,7 +111,6 @@ import {
   findOrCreateOpenConversation,
   getContact,
   getConversation,
-  listConversations,
   listMessages,
   listWaitEpisodes,
   summarizeWait,
@@ -134,6 +133,24 @@ import {
   setStageFlags,
   updateOpportunityDetails,
 } from "./crm";
+import {
+  addLabel,
+  distributeConversation,
+  getLeadDistribution,
+  isDuplicateInbound,
+  listCentralInbox,
+  listConversationEvents,
+  listInbox,
+  listLabels,
+  logConversationEvent,
+  markDeliveryFailed,
+  parseInboxFilters,
+  realSendEnabled,
+  removeLabel,
+  setAssignee,
+  setLeadDistribution,
+} from "./ops";
+import { centralInboxPage, conversationOpsPanel } from "./viewsOps";
 import { computeDashboard } from "./dashboard";
 import { db, runMigrations } from "./db";
 import { type Company, findMembership,
@@ -315,6 +332,7 @@ app.post("/webhooks/whatsapp", whatsappJsonParser, async (req, res) => {
       continue;
     }
     for (const msg of entry.messages) {
+      if (!msg.waMessageId || (await isDuplicateInbound(connection.company_id, msg.waMessageId))) continue;
       const contact = await findOrCreateContact(connection.company_id, msg.contactName ?? msg.fromPhone, msg.fromPhone);
       // Atribuição CONFIRMADA: mensagem iniciada por anúncio "Clique para o WhatsApp" traz `referral` oficial.
       const referralSignals = parseWhatsAppReferral(msg.referral);
@@ -335,6 +353,7 @@ app.post("/webhooks/whatsapp", whatsappJsonParser, async (req, res) => {
         platformSignal,
         occurredAt,
       });
+      await distributeConversation(connection.company_id, conv.id);
       console.log(
         `[whatsapp] mensagem ${msg.waMessageId} registrada (empresa ${connection.company_id}, conversa ${conv.id})${platformSignal ? ` [gatilho ${platformSignal}]` : ""}`
       );
@@ -345,6 +364,7 @@ app.post("/webhooks/whatsapp", whatsappJsonParser, async (req, res) => {
       } else if (status.status === "read") {
         await updateMessageDeliveryStatus(connection.company_id, status.waMessageId, "LIDA");
       } else if (status.status === "failed") {
+        await markDeliveryFailed(connection.company_id, status.waMessageId);
         console.warn(`[whatsapp] Meta reportou falha de entrega para ${status.waMessageId} (conversa não é reaberta automaticamente).`);
       }
     }
@@ -828,11 +848,64 @@ app.use("/empresa/:companyId", async (req, res, next) => {
   }
 });
 
-app.get("/empresa/:companyId/conversas", requireCompanyAccess, async (_req, res) => {
-  const items = await listConversations(res.locals.company.id);
+app.get("/empresa/:companyId/conversas", requireCompanyAccess, async (req, res) => {
+  const company = res.locals.company;
+  const filters = parseInboxFilters(req.query as Record<string, unknown>);
   res.send(
-    inboxPage({ company: res.locals.company, user: res.locals.user, role: res.locals.membership.role, items, isDev: DEMO_MODE })
+    inboxPage({
+      company,
+      user: res.locals.user,
+      role: res.locals.membership.role,
+      items: await listInbox(company.id, res.locals.user.id, filters),
+      isDev: DEMO_MODE,
+      filters,
+      labels: await listLabels(company.id),
+      members: await listCompanyMembers(company.id),
+      distribution: await getLeadDistribution(company.id),
+    })
   );
+});
+
+/** Caixa central: só as empresas em que a própria pessoa tem vínculo. */
+app.get("/caixa-de-entrada", requireAuth, async (req, res) => {
+  const user = res.locals.user;
+  const memberships = await listMembershipsForUser(user.id);
+  const companyId = Number(req.query.empresa) || null;
+  res.send(centralInboxPage({ companies: memberships, companyId, rows: await listCentralInbox(user.id, companyId), userId: user.id }));
+});
+
+app.post("/empresa/:companyId/conversas/distribuicao", requireCompanyAdmin, async (req, res) => {
+  const company = res.locals.company;
+  const mode = (req.body as { modo?: string }).modo === "RODIZIO" ? "RODIZIO" : "MANUAL";
+  await setLeadDistribution(company.id, mode);
+  await audit("distribuicao_alterada", { companyId: company.id, userId: res.locals.user.id, detail: mode, ip: clientIp(req) });
+  res.redirect(`/empresa/${company.id}/conversas`);
+});
+
+app.post("/empresa/:companyId/conversas/:conversationId/responsavel", requireCompanyAccess, async (req, res) => {
+  const conv = await loadConversationOrNotFound(req, res);
+  if (!conv) return;
+  const raw = (req.body as { responsavel?: string }).responsavel;
+  const ok = await setAssignee(res.locals.company.id, conv.id, raw ? Number(raw) : null, res.locals.user.id);
+  if (!ok) {
+    res.status(400).send("Responsável não pertence a esta empresa.");
+    return;
+  }
+  res.redirect(`/empresa/${res.locals.company.id}/conversas/${conv.id}`);
+});
+
+app.post("/empresa/:companyId/conversas/:conversationId/etiquetas", requireCompanyAccess, async (req, res) => {
+  const conv = await loadConversationOrNotFound(req, res);
+  if (!conv) return;
+  await addLabel(res.locals.company.id, conv.id, String((req.body as { nome?: string }).nome ?? ""), res.locals.user.id);
+  res.redirect(`/empresa/${res.locals.company.id}/conversas/${conv.id}`);
+});
+
+app.post("/empresa/:companyId/conversas/:conversationId/etiquetas/:labelId/remover", requireCompanyAccess, async (req, res) => {
+  const conv = await loadConversationOrNotFound(req, res);
+  if (!conv) return;
+  await removeLabel(res.locals.company.id, conv.id, Number(req.params.labelId), res.locals.user.id);
+  res.redirect(`/empresa/${res.locals.company.id}/conversas/${conv.id}`);
 });
 
 app.post("/empresa/:companyId/conversas/nova", requireCompanyAccess, async (req, res) => {
@@ -886,6 +959,16 @@ app.get("/empresa/:companyId/conversas/:conversationId", requireCompanyAccess, a
       episodes: await listWaitEpisodes(conv.id),
       assignedUserName: assignedUser?.name ?? null,
       isDev: DEMO_MODE,
+      sendBlocked: conv.channel === "WHATSAPP_OFICIAL" && !realSendEnabled(),
+      opsPanel: conversationOpsPanel({
+        companyId: company.id,
+        conversationId: conv.id,
+        assignedUserId: conv.assigned_user_id,
+        members: await listCompanyMembers(company.id),
+        origin: (await listInbox(company.id, res.locals.user.id, parseInboxFilters({}))).find((i) => i.id === conv.id)!,
+        companyName: company.name,
+        events: await listConversationEvents(company.id, conv.id),
+      }),
     })
   );
 });
@@ -901,6 +984,7 @@ app.post("/empresa/:companyId/conversas/:conversationId/encerrar", requireCompan
   const conv = await loadConversationOrNotFound(req, res);
   if (!conv) return;
   await closeConversation(res.locals.company.id, conv.id);
+  await logConversationEvent(res.locals.company.id, conv.id, res.locals.user.id, "ENCERRADA");
   res.redirect(`/empresa/${res.locals.company.id}/conversas/${conv.id}`);
 });
 
@@ -911,6 +995,12 @@ app.post("/empresa/:companyId/conversas/:conversationId/responder", requireCompa
   const { body, simular_falha } = req.body as { body?: string; simular_falha?: string };
   if (!body || !body.trim()) {
     res.redirect(`/empresa/${company.id}/conversas/${conv.id}`);
+    return;
+  }
+
+  if (conv.channel === "WHATSAPP_OFICIAL" && !realSendEnabled()) {
+    // Trava global: nada sai para o cliente e nada é registrado como enviado.
+    res.status(409).send("Envio real de WhatsApp está desativado neste servidor. A mensagem NÃO foi enviada.");
     return;
   }
 

@@ -784,3 +784,12 @@ Reais: tudo que vem de `marketing_metrics_daily` (campanha), CRM (leads, qualifi
 
 ### Pendências
 Sem verificação de posse do e-mail e sem MFA; o limite de tentativas é em memória (uma instância).
+
+## Etapa: Atendimento pelo WhatsApp (03/12/2026, branch `fix/seguranca-p0`, NÃO publicada)
+
+- **Trava de envio real**: sem `WHATSAPP_SEND_ENABLED=true` nenhuma resposta sai pela Cloud API (409 e aviso na tela). **Atenção:** ao publicar, o envio fica desligado até a variável ser definida. Receber continua.
+- Deduplicação à prova de entregas simultâneas (mensagem e contato); reentrega não abre conversa nova; falha de entrega marca a mensagem; "entregue" atrasado não rebaixa "lida".
+- Etiquetas, responsável (transferência), histórico da conversa, filtros da caixa, origem e campanha quando informadas, distribuição opcional entre atendentes (desligada por padrão) e caixa de entrada central (`/caixa-de-entrada`, só empresas do próprio usuário).
+- Não implementado: mídia (imagem/áudio), templates, janela de 24h, respostas rápidas.
+- Verificado: `npm test` 149/149 (SQLite). Não testado com a Meta real; o número de teste não foi alterado.
+- Reverter: `git revert` do commit; as tabelas novas da migração `atendimento` podem ficar.

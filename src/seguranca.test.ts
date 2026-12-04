@@ -3,20 +3,10 @@
  * isolamento entre empresas e permissões — pelas rotas HTTP reais.
  */
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import type { AddressInfo } from "node:net";
-import path from "node:path";
 import test from "node:test";
+import { Browser, isolateEnv, listen, PASSWORD, type Running } from "./testing/harness";
 
-// Antes de qualquer import: nada do .env local (pode apontar para um banco real). Só o Postgres local do test:pg passa.
-process.env.CRM_SKIP_ENV_FILE = "1";
-if (!/@(localhost|127\.0\.0\.1)[:/]/.test(process.env.DATABASE_URL ?? "")) process.env.DATABASE_URL = "";
-for (const name of ["WHATSAPP_ACCESS_TOKEN", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN", "CREDENTIAL_ENCRYPTION_KEY"]) process.env[name] = "";
-const TEST_DB = path.join(__dirname, "..", "data", "test-seguranca.sqlite3");
-if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
-process.env.DATABASE_FILE = TEST_DB;
-process.env.TEST_SCHEMA = "test_seguranca";
-process.env.TEST_SCHEMA_RESET = "1";
+isolateEnv("seguranca");
 
 let Ac: typeof import("./access.js");
 let At: typeof import("./attendance.js");
@@ -25,10 +15,7 @@ let C: typeof import("./crm.js");
 let Dbm: typeof import("./db.js");
 let M: typeof import("./models.js");
 let S: typeof import("./sessionStore.js");
-let base = "";
-let server: import("node:http").Server;
-
-const PASSWORD = "senha-de-teste-123";
+let web: Running;
 
 test.before(async () => {
   Ac = await import("./access.js");
@@ -40,14 +27,11 @@ test.before(async () => {
   S = await import("./sessionStore.js");
   const { app } = await import("./server.js");
   await Dbm.runMigrations();
-  server = app.listen(0);
-  await new Promise<void>((resolve) => server.once("listening", () => resolve()));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  web = await listen(app);
 });
 
 test.after(async () => {
-  server.closeAllConnections();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await web.close();
   await Dbm.db.close();
 });
 
@@ -80,50 +64,8 @@ async function company(name: string) {
 
 const hashOf = async (id: number) => (await M.findUserById(id))!.password_hash;
 
-class Browser {
-  private cookie = "";
-  private csrf = "";
-
-  async get(url: string): Promise<{ status: number; body: string }> {
-    return this.send("GET", url);
-  }
-
-  async post(url: string, form: Record<string, string> = {}): Promise<{ status: number; body: string }> {
-    return this.send("POST", url, { _csrf: this.csrf, ...form });
-  }
-
-  private async send(method: string, url: string, form?: Record<string, string>) {
-    const res = await fetch(base + url, {
-      method,
-      redirect: "manual",
-      headers: { ...(this.cookie ? { cookie: this.cookie } : {}), ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
-      body: form ? new URLSearchParams(form).toString() : undefined,
-    });
-    const set = res.headers.getSetCookie()[0];
-    if (set) this.cookie = set.split(";")[0];
-    const body = await res.text();
-    const found = /name="_csrf" value="([0-9a-f]+)"/.exec(body);
-    if (found) this.csrf = found[1];
-    return { status: res.status, body };
-  }
-
-  async login(email: string, password = PASSWORD): Promise<this> {
-    await this.get("/login");
-    const res = await this.post("/login", { email, password });
-    assert.equal(res.status, 302, `login de ${email}`);
-    await this.get("/login"); // a sessão é regenerada: busca o token novo numa página com formulário
-    return this;
-  }
-
-  /** Após o login, /login redireciona; o token vem de qualquer página com formulário. */
-  async refresh(url: string): Promise<this> {
-    await this.get(url);
-    return this;
-  }
-}
-
-async function signedIn(email: string, formPage: string): Promise<Browser> {
-  return (await new Browser().login(email)).refresh(formPage);
+function signedIn(email: string, formPage: string): Promise<Browser> {
+  return new Browser(web.base).login(email, formPage);
 }
 
 async function pendingTokens(userId: number): Promise<number> {
@@ -139,7 +81,7 @@ test("convite para conta existente nunca troca a senha: exige a senha atual", as
   const before = await hashOf(b.admin.id);
   const token = await Ac.createInvite(a.id, b.admin.email.toUpperCase(), "AGENT", a.admin.id);
 
-  const visitor = new Browser();
+  const visitor = new Browser(web.base);
   const form = await visitor.get(`/convite/${token}`);
   assert.match(form.body, /Senha atual/);
 
@@ -183,7 +125,7 @@ test("tentativas de senha no convite têm limite", async () => {
   const a = await company("Limite A");
   const b = await company("Limite B");
   const token = await Ac.createInvite(a.id, b.admin.email, "AGENT", a.admin.id);
-  const visitor = new Browser();
+  const visitor = new Browser(web.base);
   await visitor.get(`/convite/${token}`);
   for (let i = 0; i < 5; i++) await visitor.post(`/convite/${token}`, { password: `errada-${i}-123456` });
   assert.equal((await visitor.post(`/convite/${token}`, { password: PASSWORD })).status, 429);

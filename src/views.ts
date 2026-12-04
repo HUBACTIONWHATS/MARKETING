@@ -1,4 +1,5 @@
 import { currentShell, PROVIDER_NAV_LABEL, type ShellContext } from "./shellContext";
+import type { InboxFilters, InboxItem, Label, LeadDistribution } from "./ops";
 import type { MarketingProvider } from "./marketingModels";
 import type {
   AuthorType,
@@ -631,6 +632,7 @@ export function companySelectorPage(memberships: MembershipWithCompany[]): strin
       <div class="card" style="max-width:420px">
         <h1>Escolha a empresa</h1>
         <ul class="list">${items}</ul>
+        <p><a href="/caixa-de-entrada">Caixa de entrada central &rarr;</a></p>
       </div>
     </div>`
   );
@@ -1105,7 +1107,17 @@ export function formatMinutes(min: number): string {
   return `${m}m`;
 }
 
-export function inboxPage(opts: { company: Company; user: User; role: Role; items: ConversationListItem[]; isDev: boolean }): string {
+export function inboxPage(opts: {
+  company: Company;
+  user: User;
+  role: Role;
+  items: InboxItem[];
+  isDev: boolean;
+  filters: InboxFilters;
+  labels: Label[];
+  members: { user_id: number; name: string }[];
+  distribution: LeadDistribution;
+}): string {
   const rows = opts.items
     .map((c) => {
       const info = STATUS_INFO[c.status];
@@ -1117,6 +1129,7 @@ export function inboxPage(opts: { company: Company; user: User; role: Role; item
         <div>
           <div><strong>${escapeHtml(c.contact_name)}</strong> <span class="meta">${escapeHtml(c.contact_phone)}</span></div>
           <div class="meta">${preview}</div>
+          <div class="meta">${c.assignee_name ? escapeHtml(c.assignee_name) : "sem responsável"} &middot; ${escapeHtml(SOURCE_LABELS[c.source as LeadSource] ?? c.source)}${c.campaign_name ? ` &middot; campanha ${escapeHtml(c.campaign_name)}` : ""}${c.labels.map((l) => ` <span class="badge">${escapeHtml(l.name)}</span>`).join("")}</div>
         </div>
         <span style="display:flex;gap:0.4rem;flex-wrap:wrap;justify-content:flex-end">${c.channel === "SIMULADO" ? '<span class="badge" title="Conversa simulada — não é WhatsApp real">simulada</span>' : ""}${waiting}<span class="badge ${info.badge}">${info.label}</span></span>
       </a></li>`;
@@ -1144,10 +1157,31 @@ export function inboxPage(opts: { company: Company; user: User; role: Role; item
     user: opts.user,
     role: opts.role,
     active: "conversas",
-    body: `<div class="toolbar"><h2 style="margin:0">Caixa de entrada</h2></div>
+    body: `<div class="toolbar"><h2 style="margin:0">Caixa de entrada</h2><a class="btn btn-small" href="/caixa-de-entrada">Todas as minhas empresas</a></div>
+      ${inboxFiltersForm(opts)}
       ${newConvForm}
-      <ul class="conv-list">${rows || "<li style=\"color:#94a3b8\">Nenhuma conversa ainda.</li>"}</ul>`,
+      <ul class="conv-list">${rows || "<li style=\"color:#94a3b8\">Nenhuma conversa neste filtro.</li>"}</ul>`,
   });
+}
+
+function inboxFiltersForm(opts: { company: Company; role: Role; filters: InboxFilters; labels: Label[]; members: { user_id: number; name: string }[]; distribution: LeadDistribution }): string {
+  const option = (value: string, label: string, selected: string) => `<option value="${value}" ${value === selected ? "selected" : ""}>${escapeHtml(label)}</option>`;
+  const f = opts.filters;
+  const distribution =
+    opts.role === "COMPANY_ADMIN"
+      ? `<form method="post" action="/empresa/${opts.company.id}/conversas/distribuicao" class="inline-form" style="margin-bottom:0.75rem">
+          <span class="meta">Distribuição de novos leads:</span>
+          <select name="modo">${option("MANUAL", "Manual", opts.distribution)}${option("RODIZIO", "Entre atendentes (menos conversas abertas)", opts.distribution)}</select>
+          <button type="submit" class="btn btn-small">Salvar</button>
+        </form>`
+      : "";
+  return `${distribution}<form method="get" action="/empresa/${opts.company.id}/conversas" class="inline-form" style="flex-wrap:wrap;margin-bottom:0.75rem">
+    <select name="status" aria-label="Status">${option("", "Todos os status", f.status)}${Object.entries(STATUS_INFO).map(([k, v]) => option(k, v.label, f.status)).join("")}</select>
+    <select name="responsavel" aria-label="Responsável">${option("", "Todos os responsáveis", f.assignee)}${option("eu", "Meus", f.assignee)}${option("sem", "Sem responsável", f.assignee)}${opts.members.map((m) => option(String(m.user_id), m.name, f.assignee)).join("")}</select>
+    <select name="etiqueta" aria-label="Etiqueta">${option("", "Todas as etiquetas", String(f.labelId ?? ""))}${opts.labels.map((l) => option(String(l.id), l.name, String(f.labelId ?? ""))).join("")}</select>
+    <select name="canal" aria-label="Canal">${option("", "Todos os canais", f.channel)}${option("WHATSAPP_OFICIAL", "WhatsApp oficial", f.channel)}${option("SIMULADO", "Simulado", f.channel)}</select>
+    <button type="submit" class="btn btn-small">Filtrar</button>
+  </form>`;
 }
 
 export function conversationDetailPage(opts: {
@@ -1161,6 +1195,10 @@ export function conversationDetailPage(opts: {
   episodes: WaitEpisode[];
   assignedUserName: string | null;
   isDev: boolean;
+  /** Canal real com a trava de envio ligada: sem formulário de resposta. */
+  sendBlocked?: boolean;
+  /** Responsável, etiquetas, origem e histórico (viewsOps). */
+  opsPanel?: string;
 }): string {
   const { conversation: conv } = opts;
   const info = STATUS_INFO[conv.status];
@@ -1225,7 +1263,9 @@ export function conversationDetailPage(opts: {
   </div>`;
 
   const canRespond = conv.status !== "ENCERRADO";
-  const respondForm = canRespond
+  const respondForm = opts.sendBlocked
+    ? `<div class="panel"><h3>Envio real desativado</h3><p class="meta">As mensagens recebidas continuam sendo registradas. Nenhuma resposta sai por este sistema até o envio ser autorizado no servidor.</p></div>`
+    : canRespond
     ? `<form method="post" action="/empresa/${opts.company.id}/conversas/${conv.id}/responder" class="panel">
         <h3>Responder como atendente</h3>
         <div class="field"><textarea name="body" rows="2" required placeholder="Digite a resposta..."></textarea></div>
@@ -1294,7 +1334,8 @@ export function conversationDetailPage(opts: {
           ${respondForm}
           ${devPanel}
         </div>
-        <div>${waitBox}</div>
+        <div>${waitBox}
+      ${opts.opsPanel ?? ""}</div>
       </div>`,
   });
 }
