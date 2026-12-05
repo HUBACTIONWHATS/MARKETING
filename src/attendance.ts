@@ -142,14 +142,9 @@ export function isExactOptionThree(text: string): boolean {
 export async function findOrCreateContact(companyId: number, name: string, phone: string): Promise<Contact> {
   const existing = await db.get<Contact>("SELECT * FROM contacts WHERE company_id = ? AND phone = ?", companyId, phone);
   if (existing) return existing;
-  const row = await db.get<{ id: number }>(
-    "INSERT INTO contacts (company_id, name, phone, created_at) VALUES (?, ?, ?, ?) RETURNING id",
-    companyId,
-    name,
-    phone,
-    nowIso()
-  );
-  return (await db.get<Contact>("SELECT * FROM contacts WHERE id = ?", row!.id))!;
+  // Duas mensagens simultâneas do mesmo número não podem criar dois clientes.
+  await db.run("INSERT INTO contacts (company_id, name, phone, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", companyId, name, phone, nowIso());
+  return (await db.get<Contact>("SELECT * FROM contacts WHERE company_id = ? AND phone = ?", companyId, phone))!;
 }
 
 export async function createConversation(
@@ -258,7 +253,8 @@ async function setPendingContext(conversationId: number, context: PendingContext
 
 /** Atualiza o status de entrega (ENTREGUE/LIDA) de uma mensagem já enviada, a partir do webhook de status da Meta. */
 export async function updateMessageDeliveryStatus(companyId: number, externalId: string, status: DeliveryStatus): Promise<void> {
-  await db.run("UPDATE messages SET delivery_status = ? WHERE company_id = ? AND external_id = ?", status, companyId, externalId);
+  const guard = status === "ENTREGUE" ? " AND delivery_status IS NULL" : "";
+  await db.run(`UPDATE messages SET delivery_status = ? WHERE company_id = ? AND external_id = ?${guard}`, status, companyId, externalId);
 }
 
 // --- Episódios de espera por atendimento humano -----------------------------
@@ -466,7 +462,7 @@ export async function addMessage(input: AddMessageInput): Promise<Message> {
 
   const inserted = await db.get<{ id: number }>(
     `INSERT INTO messages (company_id, conversation_id, author_type, author_user_id, body, send_status, created_at, external_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`,
     input.companyId,
     input.conversationId,
     input.authorType,
@@ -476,6 +472,13 @@ export async function addMessage(input: AddMessageInput): Promise<Message> {
     at,
     input.externalId ?? null
   );
+
+  if (!inserted) {
+    // Outra entrega do mesmo evento gravou primeiro: devolve a existente, sem repetir efeitos.
+    const winner = await db.get<Message>("SELECT * FROM messages WHERE company_id = ? AND external_id = ?", input.companyId, input.externalId);
+    if (!winner) throw new Error("Identificador externo de mensagem já usado em outra empresa.");
+    return winner;
+  }
 
   const notClosed = convo.status !== "ENCERRADO";
 
@@ -539,5 +542,5 @@ export async function addMessage(input: AddMessageInput): Promise<Message> {
   // Toda mensagem conta como atividade: mantém a caixa de entrada ordenada pela conversa mais recente.
   await db.run("UPDATE conversations SET updated_at = ? WHERE id = ?", at, input.conversationId);
 
-  return (await db.get<Message>("SELECT * FROM messages WHERE id = ?", inserted!.id))!;
+  return (await db.get<Message>("SELECT * FROM messages WHERE id = ?", inserted.id))!;
 }

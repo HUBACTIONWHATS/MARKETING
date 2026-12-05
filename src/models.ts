@@ -15,6 +15,8 @@ export interface Company {
   suspended: number; // 0 | 1
   plan_notes: string | null;
   created_at: string;
+  /** Id (UUID) da mesma empresa no HUB ACTION GERAL, quando vinculada. */
+  external_company_id?: string | null;
 }
 
 export type CompanyPlan = "DEMONSTRACAO" | "PILOTO" | "ATIVO";

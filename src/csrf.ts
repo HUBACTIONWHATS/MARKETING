@@ -15,7 +15,7 @@ import crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
-const EXEMPT_PATHS = new Set(["/webhooks/whatsapp"]);
+const EXEMPT_PATHS = new Set(["/webhooks/whatsapp", "/integration/v1/summary"]);
 
 function ensureToken(req: Request): string {
   if (!req.session.csrfToken) {
@@ -26,6 +26,11 @@ function ensureToken(req: Request): string {
 
 /** Garante o token da sessão e injeta o campo oculto em toda página com formulário POST. */
 export function csrfMiddleware(req: Request, res: Response, next: NextFunction): void {
+  // Webhook: sem navegador; criar token aqui gravaria uma sessão a cada entrega da Meta.
+  if (EXEMPT_PATHS.has(req.path)) {
+    next();
+    return;
+  }
   const token = ensureToken(req);
 
   const originalSend = res.send.bind(res);
@@ -39,7 +44,7 @@ export function csrfMiddleware(req: Request, res: Response, next: NextFunction):
     return originalSend(body as never);
   }) as typeof res.send;
 
-  if (SAFE_METHODS.has(req.method) || EXEMPT_PATHS.has(req.path)) {
+  if (SAFE_METHODS.has(req.method)) {
     next();
     return;
   }
