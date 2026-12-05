@@ -180,6 +180,45 @@ test("agregados: desligados sem segredo, exigem assinatura recente e não levam 
   }
 });
 
+test("vínculo pelo GERAL: lista e vincula só com assinatura própria; não cria, não duplica e fica na auditoria", async () => {
+  const a = await company();
+  const b = await company();
+  const secret = "v".repeat(40);
+  const sign = (method: string, payload: string, key = secret) => {
+    const ts = String(Math.floor(Date.now() / 1000));
+    return { "x-hub-timestamp": ts, "x-hub-signature-256": `sha256=${crypto.createHmac("sha256", key).update(`${ts}.${method}.${payload}`).digest("hex")}` };
+  };
+  const list = (headers: Record<string, string>) => fetch(`${web.base}/integration/v1/companies`, { headers });
+  const link = (companyId: string, externalId: string, headers = sign("POST", `/integration/v1/companies/link.${companyId}.${externalId}`)) =>
+    fetch(`${web.base}/integration/v1/companies/link`, { method: "POST", headers: { ...headers, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ company_id: companyId, external_id: externalId }) });
+  assert.equal((await list(sign("GET", "/integration/v1/companies"))).status, 404, "desligado sem segredo");
+
+  process.env.INTEGRATION_SHARED_SECRET = secret;
+  try {
+    const uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    assert.equal((await list(sign("GET", "/integration/v1/summary"))).status, 401, "assinatura do resumo não lista");
+    assert.equal((await list(sign("GET", "/integration/v1/companies", "w".repeat(40)))).status, 401);
+    const before = (await (await list(sign("GET", "/integration/v1/companies"))).json()) as { companies: { id: number; name: string; externalId: string | null }[] };
+    assert.equal(before.companies.find((c) => c.id === a.id)?.externalId, null);
+    assert.deepEqual(Object.keys(before.companies[0]).sort(), ["externalId", "id", "name"]);
+
+    assert.equal((await link(String(a.id), uuid, sign("POST", `/integration/v1/companies/link.${b.id}.${uuid}`))).status, 401, "assinatura de outra empresa não vale");
+    assert.equal((await link("999999", uuid)).status, 404, "não cria empresa");
+    assert.equal((await link(String(a.id), "nao-e-uuid")).status, 409);
+    assert.equal((await link(String(a.id), uuid)).status, 200);
+    assert.equal((await link(String(b.id), uuid)).status, 409, "um id para uma empresa só");
+    const after = (await (await list(sign("GET", "/integration/v1/companies"))).json()) as typeof before;
+    assert.equal(after.companies.length, before.companies.length);
+    assert.equal(after.companies.find((c) => c.id === a.id)?.externalId, uuid);
+    assert.ok(await Dbm.db.get("SELECT 1 AS x FROM audit_log WHERE action = 'vinculo_hub_alterado' AND company_id = ?", a.id));
+    assert.equal((await link(String(a.id), "")).status, 200, "desvincular");
+    const end = (await (await list(sign("GET", "/integration/v1/companies"))).json()) as typeof before;
+    assert.equal(end.companies.find((c) => c.id === a.id)?.externalId, null);
+  } finally {
+    process.env.INTEGRATION_SHARED_SECRET = "";
+  }
+});
+
 test("assinatura de referência (a mesma é conferida no HUB ACTION GERAL)", () => {
   assert.equal(
     I.signRequest("segredo-de-referencia-com-32-caracteres!", "1700000000", "GET", I.SUMMARY_PATH),

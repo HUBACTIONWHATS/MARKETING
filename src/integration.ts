@@ -7,6 +7,10 @@ import crypto from "crypto";
 import { db } from "./db";
 
 export const SUMMARY_PATH = "/integration/v1/summary";
+/** Lista de empresas (id, nome e vínculo) para o GERAL montar a tela de vínculo. Só nomes de empresas. */
+export const COMPANIES_PATH = "/integration/v1/companies";
+/** Vincula ou desvincula UMA empresa já existente; nunca cria nem apaga cadastro. */
+export const LINK_PATH = "/integration/v1/companies/link";
 const MAX_SKEW_SECONDS = 300;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -22,9 +26,25 @@ export function signRequest(secret: string, timestamp: string, method: string, p
 export function verifyRequest(secret: string, timestamp: string | undefined, signature: string | undefined, now: Date = new Date()): boolean {
   if (!timestamp || !signature || !/^\d{1,12}$/.test(timestamp)) return false;
   if (Math.abs(now.getTime() / 1000 - Number(timestamp)) > MAX_SKEW_SECONDS) return false;
-  const expected = Buffer.from(signRequest(secret, timestamp, "GET", SUMMARY_PATH));
+  return verifySigned(secret, timestamp, signature, "GET", SUMMARY_PATH, now);
+}
+
+/**
+ * Mesma conferência para as outras rotas: a assinatura cobre o método e o caminho (e, na escrita, os campos:
+ * "<caminho>.<id da empresa>.<uuid>"), então uma assinatura do resumo não serve para listar nem para vincular.
+ */
+export function verifySigned(secret: string, timestamp: string | undefined, signature: string | undefined, method: string, payload: string, now: Date = new Date()): boolean {
+  if (!timestamp || !signature || !/^\d{1,12}$/.test(timestamp)) return false;
+  if (Math.abs(now.getTime() / 1000 - Number(timestamp)) > MAX_SKEW_SECONDS) return false;
+  const expected = Buffer.from(signRequest(secret, timestamp, method, payload));
   const received = Buffer.from(signature);
   return expected.length === received.length && crypto.timingSafeEqual(expected, received);
+}
+
+/** Empresas do CRM para a tela de vínculo do GERAL: id, nome e o UUID vinculado (ou null). Nenhum dado de cliente. */
+export async function listCompaniesForLink(): Promise<{ id: number; name: string; externalId: string | null }[]> {
+  const rows = await db.all<{ id: number; name: string; external_company_id: string | null }>("SELECT id, name, external_company_id FROM companies ORDER BY name, id");
+  return rows.map((r) => ({ id: Number(r.id), name: r.name, externalId: r.external_company_id ?? null }));
 }
 
 /** Vincula a empresa do CRM ao id da mesma empresa no GERAL (ou desfaz com vazio). */

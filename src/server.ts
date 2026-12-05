@@ -154,7 +154,7 @@ import {
 } from "./ops";
 import { funnelReport } from "./funnel";
 import { hdaSignals, type HdaSignal } from "./hda";
-import { buildSummary, integrationSecret, linkExternalCompany, SUMMARY_PATH, verifyRequest } from "./integration";
+import { buildSummary, COMPANIES_PATH, integrationSecret, LINK_PATH, linkExternalCompany, listCompaniesForLink, SUMMARY_PATH, verifyRequest, verifySigned } from "./integration";
 import { adminFunnelPage, centralInboxPage, conversationOpsPanel, funnelReportPage, hdaPage } from "./viewsOps";
 import { computeDashboard } from "./dashboard";
 import { db, runMigrations } from "./db";
@@ -293,6 +293,49 @@ app.get(SUMMARY_PATH, async (req, res) => {
   }
   res.setHeader("Cache-Control", "no-store");
   res.json({ version: 1, generatedAt: new Date().toISOString(), demo: DEMO_MODE, companies: await buildSummary() });
+});
+
+// Vínculo de empresas pelo GERAL: lista (id, nome, vínculo) e vincula/desvincula UMA empresa existente.
+app.get(COMPANIES_PATH, async (req, res) => {
+  const secret = integrationSecret();
+  if (!secret) {
+    res.status(404).send("Não encontrado.");
+    return;
+  }
+  if (!verifySigned(secret, req.header("x-hub-timestamp"), req.header("x-hub-signature-256"), "GET", COMPANIES_PATH)) {
+    res.status(401).json({ error: "assinatura inválida" });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ version: 1, demo: DEMO_MODE, companies: await listCompaniesForLink() });
+});
+
+app.post(LINK_PATH, async (req, res) => {
+  const secret = integrationSecret();
+  if (!secret) {
+    res.status(404).send("Não encontrado.");
+    return;
+  }
+  const body = (req.body ?? {}) as { company_id?: string; external_id?: string };
+  const rawId = String(body.company_id ?? "");
+  const externalId = String(body.external_id ?? "").trim().toLowerCase();
+  if (!verifySigned(secret, req.header("x-hub-timestamp"), req.header("x-hub-signature-256"), "POST", `${LINK_PATH}.${rawId}.${externalId}`)) {
+    res.status(401).json({ error: "assinatura inválida" });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  const company = /^\d{1,9}$/.test(rawId) ? await findCompanyById(Number(rawId)) : undefined;
+  if (!company) {
+    res.status(404).json({ error: "Empresa não encontrada no CRM." });
+    return;
+  }
+  const result = await linkExternalCompany(company.id, externalId);
+  if (!result.ok) {
+    res.status(409).json({ error: result.error });
+    return;
+  }
+  await audit("vinculo_hub_alterado", { companyId: company.id, detail: `pelo HUB ACTION GERAL: ${externalId || "removido"}`, ip: clientIp(req) });
+  res.json({ version: 1, ok: true, companyId: company.id, externalId: externalId || null });
 });
 
 // --- Webhook oficial do WhatsApp (Meta Cloud API) ---------------------------
