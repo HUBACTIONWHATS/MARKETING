@@ -154,7 +154,7 @@ import {
 } from "./ops";
 import { funnelReport } from "./funnel";
 import { hdaSignals, type HdaSignal } from "./hda";
-import { buildSummary, COMPANIES_PATH, integrationSecret, LINK_PATH, linkExternalCompany, listCompaniesForLink, SUMMARY_PATH, verifyRequest, verifySigned } from "./integration";
+import { buildSummary, buildWhatsappStatus, COMPANIES_PATH, integrationSecret, LINK_PATH, linkExternalCompany, listCompaniesForLink, SUMMARY_PATH, verifyRequest, verifySigned, WHATSAPP_PATH } from "./integration";
 import { adminFunnelPage, centralInboxPage, conversationOpsPanel, funnelReportPage, hdaPage } from "./viewsOps";
 import { computeDashboard } from "./dashboard";
 import { db, runMigrations } from "./db";
@@ -308,6 +308,21 @@ app.get(COMPANIES_PATH, async (req, res) => {
   }
   res.setHeader("Cache-Control", "no-store");
   res.json({ version: 1, demo: DEMO_MODE, companies: await listCompaniesForLink() });
+});
+
+// Saúde da conexão do WhatsApp das empresas vinculadas: só leitura e só agregados (nunca telefone inteiro, nome, mensagem ou token).
+app.get(WHATSAPP_PATH, async (req, res) => {
+  const secret = integrationSecret();
+  if (!secret) {
+    res.status(404).send("Não encontrado.");
+    return;
+  }
+  if (!verifySigned(secret, req.header("x-hub-timestamp"), req.header("x-hub-signature-256"), "GET", WHATSAPP_PATH)) {
+    res.status(401).json({ error: "assinatura inválida" });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ version: 1, demo: DEMO_MODE, companies: await buildWhatsappStatus() });
 });
 
 app.post(LINK_PATH, async (req, res) => {

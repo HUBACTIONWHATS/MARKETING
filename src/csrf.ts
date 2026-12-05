@@ -15,7 +15,7 @@ import crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
-const EXEMPT_PATHS = new Set(["/webhooks/whatsapp", "/integration/v1/summary", "/integration/v1/companies", "/integration/v1/companies/link"]);
+const EXEMPT_PATHS = new Set(["/webhooks/whatsapp", "/integration/v1/summary", "/integration/v1/companies", "/integration/v1/companies/link", "/integration/v1/whatsapp"]);
 
 function ensureToken(req: Request): string {
   if (!req.session.csrfToken) {
