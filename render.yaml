@@ -1,4 +1,5 @@
-# Blueprint do Render (https://render.com/docs/blueprint-spec) — atalho para
+- key: DEMO_MODE
+  value: "false"# Blueprint do Render (https://render.com/docs/blueprint-spec) — atalho para
 # criar o serviço já com os comandos e variáveis corretas. Ao importar este
 # arquivo, o Render pede para você preencher DATABASE_URL manualmente (nunca
 # fica neste arquivo, que é público no repositório). Se a importação do
